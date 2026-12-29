@@ -2,8 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show DartPluginRegistrant, ImageFilter;
+import 'dart:ui' show ImageFilter;
 
+import 'package:crypto/crypto.dart';
 import 'package:drift/drift.dart' as d;
 import 'package:drift/native.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,8 +17,10 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:workmanager/workmanager.dart';
 import 'package:xml/xml.dart';
+
+part 'window_engine.dart';
+part 'report_pipeline.dart';
 
 const domains = [
   'Economics',
@@ -30,12 +33,72 @@ const domains = [
   'Politics',
   'Medicine',
   'Culture',
+  'Cybersecurity',
+  'Education',
+  'Environment',
+  'Climate',
+  'Energy',
+  'Business',
+  'Startups',
+  'Markets',
+  'Banking',
+  'Personal Finance',
+  'Cryptocurrency',
+  'Law',
+  'Defence',
+  'Space',
+  'Agriculture',
+  'Infrastructure',
+  'Transport',
+  'Automotive',
+  'Sports',
+  'Entertainment',
+  'Cinema',
+  'Books',
+  'Art',
+  'History',
+  'Geopolitics',
+  'International Relations',
+  'Public Policy',
+  'Elections',
+  'Human Rights',
+  'Social Issues',
+  'Weather',
+  'Disasters',
+  'Research',
+  'Biotechnology',
+  'Robotics',
+  'Semiconductors',
+  'Computing',
+  'Open Source',
+  'Data Science',
+  'Telecommunications',
+  'Gaming',
+  'Travel',
+  'Food',
+  'Lifestyle',
+  'Employment',
+  'Real Estate',
+  'Consumer Affairs',
+  'Public Health',
+  'Indian Affairs',
+  'Digital Privacy',
+  'Mental Health',
+  'Supply Chain',
+  'Water Resources',
+  'Urban Planning',
+  'Taxation',
+  'Space Technology',
+  'Renewable Energy',
+  'Insurance',
+  'Labour Rights',
+  'Disaster Management',
+  'Media',
 ];
 final sources = List<String>.unmodifiable(feedSpecs.keys);
 const gold = Color(0xffc9a76b),
     green = Color(0xff00c99b),
     red = Color(0xfff43f43);
-const appTask = 'com.episteme.collect';
 const secure = FlutterSecureStorage(
   iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
 );
@@ -71,6 +134,9 @@ class Config {
   final String name, unit;
   final List<String> topics, feeds;
   final bool enabled;
+  final String windowMode, snapshotMode, alarmUri, alarmName;
+  final int windowStart, windowEnd, reportSecond;
+  final Map<String, int> quotas;
   Config({
     required this.id,
     required this.name,
@@ -83,6 +149,14 @@ class Config {
     required this.enabled,
     required this.next,
     required this.revision,
+    this.windowMode = 'legacy',
+    this.windowStart = 0,
+    this.windowEnd = 0,
+    this.reportSecond = 0,
+    this.quotas = const {},
+    this.snapshotMode = 'limited',
+    this.alarmUri = '',
+    this.alarmName = '',
   });
   factory Config.row(Map<String, dynamic> r) => Config(
     id: r['id'] as int,
@@ -96,13 +170,27 @@ class Config {
     enabled: r['enabled'] == 1,
     next: r['next_at'] as int,
     revision: r['revision'] as int,
+    windowMode: r['window_mode'] as String? ?? 'legacy',
+    windowStart: r['window_start'] as int? ?? 0,
+    windowEnd: r['window_end'] as int? ?? 0,
+    reportSecond: r['report_sec'] as int? ?? 0,
+    quotas: Map<String, int>.from(
+      jsonDecode(r['quotas'] as String? ?? '{}') as Map,
+    ),
+    snapshotMode: r['snapshot_mode'] as String? ?? 'limited',
+    alarmUri: r['alarm_uri'] as String? ?? '',
+    alarmName: r['alarm_name'] as String? ?? '',
   );
   Duration get period => unit == 'minutes'
       ? Duration(minutes: interval)
       : unit == 'days'
       ? Duration(days: interval)
       : Duration(hours: interval);
-  String get cadence => unit == 'days' && interval == 1
+  String get cadence => windowMode == 'report'
+      ? 'Daily · 15 min before report'
+      : windowMode != 'legacy'
+      ? windowLabel(this)
+      : unit == 'days' && interval == 1
       ? 'Daily'
       : 'Every $interval ${interval == 1 ? (unit == 'days'
                   ? 'day'
@@ -115,6 +203,9 @@ class Snapshot {
   final int id, configId, published, delivered;
   final String title, summary, domain, source, url, configName;
   final bool saved;
+  final int score, missingAt, rank;
+  final String analysis;
+  final String folder;
   Snapshot(Map<String, dynamic> r)
     : id = r['id'] as int,
       configId = r['config_id'] as int,
@@ -126,7 +217,12 @@ class Snapshot {
       source = r['source'] as String,
       url = r['url'] as String,
       configName = r['config_name'] as String,
-      saved = r['saved'] == 1;
+      saved = r['saved'] == 1,
+      score = r['score'] as int? ?? 0,
+      folder = r['folder'] as String? ?? '',
+      missingAt = r['missing_at'] as int? ?? 0,
+      rank = r['rank'] as int? ?? 0,
+      analysis = r['analysis'] as String? ?? '';
 }
 
 class Store extends d.GeneratedDatabase {
@@ -154,6 +250,8 @@ class Store extends d.GeneratedDatabase {
     'settings',
     'dismissed',
     'processed',
+    'saved_records',
+    'folders',
   ];
   static const columns = <String, List<String>>{
     'configs': [
@@ -168,6 +266,14 @@ class Store extends d.GeneratedDatabase {
       'enabled',
       'next_at',
       'revision',
+      'window_mode',
+      'window_start',
+      'window_end',
+      'quotas',
+      'report_sec',
+      'snapshot_mode',
+      'alarm_uri',
+      'alarm_name',
     ],
     'snapshots': [
       'id',
@@ -182,7 +288,31 @@ class Store extends d.GeneratedDatabase {
       'ready_at',
       'delivered',
       'saved',
+      'score',
+      'rank',
+      'analysis',
     ],
+    'saved_records': [
+      'id',
+      'config_id',
+      'config_name',
+      'title',
+      'summary',
+      'domain',
+      'source',
+      'url',
+      'published',
+      'ready_at',
+      'delivered',
+      'saved',
+      'score',
+      'folder',
+      'check_at',
+      'missing_at',
+      'rank',
+      'analysis',
+    ],
+    'folders': ['name'],
     'settings': ['k', 'v'],
     'dismissed': ['config_id', 'url'],
     'processed': ['config_id', 'url', 'seen_at'],
@@ -207,16 +337,34 @@ class Store extends d.GeneratedDatabase {
     }
     await transaction(() async {
       for (final t in dataTables) {
-        final list = data[t] ?? (t == 'processed' ? [] : null);
+        final list =
+            data[t] ??
+            (['processed', 'saved_records', 'folders'].contains(t) ? [] : null);
         if (list is! List) throw ApiFailure('Storage data is incomplete.');
         final fields = columns[t]!;
         for (final row in list) {
-          if (row is! Map || !fields.every(row.containsKey)) {
+          if (row is! Map) throw ApiFailure('Invalid stored row.');
+          final defaults = <String, dynamic>{
+            'window_mode': 'legacy',
+            'window_start': 0,
+            'window_end': 0,
+            'quotas': '{}',
+            'report_sec': 0,
+            'score': 0,
+            'rank': 0,
+            'analysis': '',
+            'snapshot_mode': 'limited',
+            'alarm_uri': '',
+            'alarm_name': '',
+          };
+          if (!fields.every(
+            (f) => row.containsKey(f) || defaults.containsKey(f),
+          )) {
             throw ApiFailure('Invalid stored row.');
           }
           await customStatement(
             'INSERT INTO $t(${fields.join(',')}) VALUES(${List.filled(fields.length, '?').join(',')})',
-            [for (final f in fields) row[f]],
+            [for (final f in fields) row.containsKey(f) ? row[f] : defaults[f]],
           );
         }
       }
@@ -224,7 +372,7 @@ class Store extends d.GeneratedDatabase {
       if (sequence is List) {
         for (final row in sequence) {
           if (row is Map &&
-              ['configs', 'snapshots'].contains(row['name']) &&
+              ['configs', 'snapshots', 'saved_records'].contains(row['name']) &&
               row['seq'] is int) {
             await customStatement('DELETE FROM sqlite_sequence WHERE name=?', [
               row['name'],
@@ -237,6 +385,18 @@ class Store extends d.GeneratedDatabase {
         }
       }
     });
+    await customStatement(
+      "INSERT OR IGNORE INTO saved_records(config_id,config_name,title,summary,domain,source,url,published,ready_at,delivered,saved,score,folder,check_at,missing_at,rank,analysis) SELECT config_id,config_name,title,summary,domain,source,url,published,ready_at,delivered,1,score,'',0,0,rank,analysis FROM snapshots WHERE saved=1",
+    );
+    await customStatement('UPDATE snapshots SET saved=0 WHERE saved=1');
+    if (!data.containsKey('saved_records')) {
+      await customStatement(
+        'DELETE FROM snapshots WHERE delivered>0 AND delivered<(SELECT MAX(delivered) FROM snapshots)',
+      );
+    }
+    await customStatement(
+      "DELETE FROM snapshots WHERE delivered=0 AND config_id IN (SELECT id FROM configs WHERE window_mode='legacy')",
+    );
   }
 
   @override
@@ -249,10 +409,16 @@ class Store extends d.GeneratedDatabase {
   d.MigrationStrategy get migration => d.MigrationStrategy(
     onCreate: (_) async {
       await customStatement(
-        'CREATE TABLE configs(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,topics TEXT NOT NULL,feeds TEXT NOT NULL,interval_n INTEGER NOT NULL,unit TEXT NOT NULL,report_min INTEGER NOT NULL,max_items INTEGER NOT NULL,enabled INTEGER NOT NULL,next_at INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0)',
+        'CREATE TABLE configs(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,topics TEXT NOT NULL,feeds TEXT NOT NULL,interval_n INTEGER NOT NULL,unit TEXT NOT NULL,report_min INTEGER NOT NULL,max_items INTEGER NOT NULL,enabled INTEGER NOT NULL,next_at INTEGER NOT NULL,revision INTEGER NOT NULL DEFAULT 0,window_mode TEXT NOT NULL DEFAULT \'legacy\',window_start INTEGER NOT NULL DEFAULT 0,window_end INTEGER NOT NULL DEFAULT 0,quotas TEXT NOT NULL DEFAULT \'{}\',report_sec INTEGER NOT NULL DEFAULT 0,snapshot_mode TEXT NOT NULL DEFAULT \'limited\',alarm_uri TEXT NOT NULL DEFAULT \'\',alarm_name TEXT NOT NULL DEFAULT \'\')',
       );
       await customStatement(
-        'CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,config_id INTEGER NOT NULL,config_name TEXT NOT NULL,title TEXT NOT NULL,summary TEXT NOT NULL,domain TEXT NOT NULL,source TEXT NOT NULL,url TEXT NOT NULL,published INTEGER NOT NULL,ready_at INTEGER NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,saved INTEGER NOT NULL DEFAULT 0, UNIQUE(config_id,url))',
+        'CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,config_id INTEGER NOT NULL,config_name TEXT NOT NULL,title TEXT NOT NULL,summary TEXT NOT NULL,domain TEXT NOT NULL,source TEXT NOT NULL,url TEXT NOT NULL,published INTEGER NOT NULL,ready_at INTEGER NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,saved INTEGER NOT NULL DEFAULT 0, score INTEGER NOT NULL DEFAULT 0,rank INTEGER NOT NULL DEFAULT 0,analysis TEXT NOT NULL DEFAULT \'\', UNIQUE(config_id,url))',
+      );
+      await customStatement(
+        "CREATE TABLE saved_records(id INTEGER PRIMARY KEY AUTOINCREMENT,config_id INTEGER NOT NULL,config_name TEXT NOT NULL,title TEXT NOT NULL,summary TEXT NOT NULL,domain TEXT NOT NULL,source TEXT NOT NULL,url TEXT NOT NULL,published INTEGER NOT NULL,ready_at INTEGER NOT NULL,delivered INTEGER NOT NULL,saved INTEGER NOT NULL DEFAULT 1,score INTEGER NOT NULL DEFAULT 0,folder TEXT NOT NULL DEFAULT '',check_at INTEGER NOT NULL DEFAULT 0,missing_at INTEGER NOT NULL DEFAULT 0,rank INTEGER NOT NULL DEFAULT 0,analysis TEXT NOT NULL DEFAULT '', UNIQUE(config_id,url))",
+      );
+      await customStatement(
+        'CREATE TABLE folders(name TEXT PRIMARY KEY COLLATE NOCASE)',
       );
       await customStatement(
         'CREATE TABLE settings(k TEXT PRIMARY KEY,v TEXT NOT NULL)',
@@ -286,19 +452,10 @@ class Store extends d.GeneratedDatabase {
   Future<List<Snapshot>> snapshots(bool saved) async {
     final r = saved
         ? await rows(
-            'SELECT * FROM snapshots WHERE saved=1 ORDER BY delivered DESC,id DESC',
+            'SELECT * FROM saved_records ORDER BY delivered DESC,id DESC',
           )
         : await rows(
-            'SELECT * FROM snapshots WHERE delivered>=? ORDER BY delivered DESC,id ASC',
-            [
-              d.Variable.withInt(
-                DateTime(
-                  DateTime.now().year,
-                  DateTime.now().month,
-                  DateTime.now().day,
-                ).millisecondsSinceEpoch,
-              ),
-            ],
+            'SELECT s.id,s.config_id,s.config_name,s.title,s.summary,s.domain,s.source,s.url,s.published,s.delivered,s.score,s.rank,s.analysis,CASE WHEN EXISTS(SELECT 1 FROM saved_records b WHERE b.config_id=s.config_id AND b.url=s.url) THEN 1 ELSE 0 END AS saved FROM snapshots s WHERE s.delivered>0 ORDER BY s.config_id,s.rank,s.id ASC',
           );
     return r.map(Snapshot.new).toList();
   }
@@ -316,45 +473,47 @@ class Store extends d.GeneratedDatabase {
   );
   Future<void> putConfig(Config c) async {
     await transaction(() async {
+      final args = <Object?>[
+        c.name,
+        jsonEncode(c.topics),
+        jsonEncode(c.feeds),
+        c.interval,
+        c.unit,
+        c.report,
+        c.limit,
+        c.enabled ? 1 : 0,
+        c.windowMode == 'report'
+            ? nextReportTarget(c, nowMs()) - reportLead
+            : nowMs(),
+        c.windowMode,
+        c.windowStart,
+        c.windowEnd,
+        jsonEncode(c.quotas),
+        c.reportSecond,
+        c.snapshotMode,
+        c.alarmUri,
+        c.alarmName,
+      ];
       if (c.id == 0) {
         await customStatement(
-          'INSERT INTO configs(name,topics,feeds,interval_n,unit,report_min,max_items,enabled,next_at) VALUES(?,?,?,?,?,?,?,?,?)',
-          [
-            c.name,
-            jsonEncode(c.topics),
-            jsonEncode(c.feeds),
-            c.interval,
-            c.unit,
-            c.report,
-            c.limit,
-            c.enabled ? 1 : 0,
-            nowMs(),
-          ],
+          'INSERT INTO configs(name,topics,feeds,interval_n,unit,report_min,max_items,enabled,next_at,window_mode,window_start,window_end,quotas,report_sec,snapshot_mode,alarm_uri,alarm_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+          args,
         );
       } else {
         await customStatement(
-          'UPDATE configs SET name=?,topics=?,feeds=?,interval_n=?,unit=?,report_min=?,max_items=?,enabled=?,next_at=?,revision=revision+1 WHERE id=?',
-          [
-            c.name,
-            jsonEncode(c.topics),
-            jsonEncode(c.feeds),
-            c.interval,
-            c.unit,
-            c.report,
-            c.limit,
-            c.enabled ? 1 : 0,
-            nowMs(),
-            c.id,
-          ],
+          'UPDATE configs SET name=?,topics=?,feeds=?,interval_n=?,unit=?,report_min=?,max_items=?,enabled=?,next_at=?,window_mode=?,window_start=?,window_end=?,quotas=?,report_sec=?,snapshot_mode=?,alarm_uri=?,alarm_name=?,revision=revision+1 WHERE id=?',
+          [...args, c.id],
         );
-        await customStatement(
-          'DELETE FROM snapshots WHERE config_id=? AND delivered=0',
-          [c.id],
-        );
-        await customStatement('DELETE FROM processed WHERE config_id=?', [
-          c.id,
-        ]);
+        await setSetting('run_${c.id}', '');
+        await setSetting('report_${c.id}', '');
       }
+      final recent = List<String>.from(
+        jsonDecode(await setting('recent_domains', '[]')) as List,
+      );
+      await setSetting(
+        'recent_domains',
+        jsonEncode({...c.topics, ...recent}.take(10).toList()),
+      );
     });
   }
 
@@ -362,14 +521,15 @@ class Store extends d.GeneratedDatabase {
     await transaction(() async {
       await customStatement(
         'UPDATE configs SET enabled=?,next_at=?,revision=revision+1 WHERE id=?',
-        [enabled ? 1 : 0, nowMs(), c.id],
+        [
+          enabled ? 1 : 0,
+          c.windowMode == 'report'
+              ? nextReportTarget(c, nowMs()) - reportLead
+              : nowMs(),
+          c.id,
+        ],
       );
-      if (!enabled) {
-        await customStatement(
-          'DELETE FROM snapshots WHERE config_id=? AND delivered=0',
-          [c.id],
-        );
-      }
+      await setSetting('run_${c.id}', '');
     });
   }
 
@@ -381,7 +541,15 @@ class Store extends d.GeneratedDatabase {
         [c.id],
       );
       await customStatement('DELETE FROM processed WHERE config_id=?', [c.id]);
-      for (final prefix in ['error_', 'started_', 'finished_', 'status_']) {
+      for (final prefix in [
+        'error_',
+        'started_',
+        'finished_',
+        'status_',
+        'run_',
+        'report_',
+        'last_cutoff_',
+      ]) {
         await customStatement('DELETE FROM settings WHERE k=?', [
           '$prefix${c.id}',
         ]);
@@ -392,6 +560,8 @@ class Store extends d.GeneratedDatabase {
   Future<void> clear() async {
     await transaction(() async {
       await customStatement('DELETE FROM snapshots');
+      await customStatement('DELETE FROM saved_records');
+      await customStatement('DELETE FROM folders');
       await customStatement('DELETE FROM configs');
       await customStatement('DELETE FROM dismissed');
       await customStatement('DELETE FROM processed');
@@ -420,7 +590,7 @@ class SelectedStorage {
   }
 
   static Future<T> locked<T>(Future<T> Function() work) async {
-    final deadline = DateTime.now().add(const Duration(seconds: 30));
+    final deadline = DateTime.now().add(const Duration(seconds: 120));
     while (await channel.invokeMethod<bool>('acquire') != true) {
       if (DateTime.now().isAfter(deadline)) {
         throw ApiFailure(
@@ -440,6 +610,12 @@ class SelectedStorage {
       channel.invokeMethod<String>('read', {'uri': uri});
   static Future<void> write(String uri, String data) =>
       channel.invokeMethod<void>('write', {'uri': uri, 'data': data});
+  static Future<void> checkpoint(Store db) async {
+    final uri = await location();
+    if (uri == null) throw ApiFailure('Storage unavailable.');
+    await write(uri, await db.exportData());
+  }
+
   static Future<T> access<T>(
     Future<T> Function(Store) work, {
     bool writeBack = true,
@@ -454,10 +630,21 @@ class SelectedStorage {
     final db = Store.memory();
     try {
       await db.importData(raw);
+      if (writeBack) {
+        await ReportPipeline.migrate(db);
+      }
       final result = await work(db);
       if (writeBack) {
         final updated = await db.exportData();
         if (updated != raw) await write(uri, updated);
+        if (await Notices.flush(db)) await write(uri, await db.exportData());
+      }
+      if (writeBack && Platform.isAndroid) {
+        try {
+          await ReportPipeline.syncAlarms(db);
+        } catch (e) {
+          debugPrint('Alarm schedule: ${shortError(e)}');
+        }
       }
       if (afterCommit != null) await afterCommit(db);
       return result;
@@ -575,27 +762,54 @@ class Notices {
 
   static Future<void> send(Store db, String title, String body) async {
     if (await db.setting('notifications', '1') != '1') return;
-    try {
-      await init();
-      await plugin.show(
-        id: nowMs() % 2147483647,
-        title: title,
-        body: body,
-        notificationDetails: NotificationDetails(
-          android: AndroidNotificationDetails(
-            'episteme_news',
-            'Episteme news',
-            channelDescription: 'Search, completion, reports and errors',
-            importance: Importance.high,
-            priority: Priority.high,
-          ),
-          iOS: DarwinNotificationDetails(),
-          windows: WindowsNotificationDetails(),
-        ),
-      );
-    } catch (e) {
-      debugPrint('Notification failed: $e');
+    final entries = (jsonDecode(
+      await db.setting('notification_outbox', '[]'),
+    ) as List).map((v) => Map<String, dynamic>.from(v as Map)).toList();
+    final last =
+        int.tryParse(await db.setting('notification_serial', '0')) ?? 0;
+    final id = last >= 2147483646 ? 1 : last + 1;
+    entries.add({'id': id, 'title': title, 'body': body});
+    await db.setSetting('notification_serial', '$id');
+    await db.setSetting('notification_outbox', jsonEncode(entries));
+  }
+
+  static Future<bool> flush(Store db) async {
+    final entries = (jsonDecode(
+      await db.setting('notification_outbox', '[]'),
+    ) as List).map((v) => Map<String, dynamic>.from(v as Map)).toList();
+    if (entries.isEmpty) return false;
+    if (await db.setting('notifications', '1') != '1') {
+      await db.setSetting('notification_outbox', '[]');
+      return true;
     }
+    final remaining = <Map<String, dynamic>>[];
+    for (final e in entries) {
+      try {
+        await init();
+        await plugin.show(
+          id: e['id'] as int,
+          title: e['title'] as String,
+          body: e['body'] as String,
+          notificationDetails: NotificationDetails(
+            android: AndroidNotificationDetails(
+              'episteme_news',
+              'Episteme news',
+              channelDescription: 'Search, completion, reports and errors',
+              importance: Importance.high,
+              priority: Priority.high,
+            ),
+            iOS: DarwinNotificationDetails(),
+            windows: WindowsNotificationDetails(),
+          ),
+        );
+      } catch (error) {
+        remaining.add(e);
+        debugPrint('Notification failed: $error');
+      }
+    }
+    if (remaining.length == entries.length) return false;
+    await db.setSetting('notification_outbox', jsonEncode(remaining));
+    return true;
   }
 }
 
@@ -789,7 +1003,18 @@ class AiApi {
         if (payload != null) req.body = jsonEncode(payload);
         final response = await (() async {
           final stream = await client.send(req);
-          return http.Response.fromStream(stream);
+          final body = <int>[];
+          await for (final chunk in stream.stream) {
+            if (body.length + chunk.length > 2 * 1024 * 1024) {
+              throw ApiFailure('Provider response too large.');
+            }
+            body.addAll(chunk);
+          }
+          return http.Response.bytes(
+            body,
+            stream.statusCode,
+            headers: stream.headers,
+          );
         })().timeout(const Duration(seconds: 60));
         final status = response.statusCode;
         if (status >= 200 && status < 300) {
@@ -811,7 +1036,8 @@ class AiApi {
             response.headers['retry-after'],
           );
         }
-        if (retryable &&
+        if (payload == null &&
+            retryable &&
             attempt < 2 &&
             (retryAfter == null || retryAfter <= 20)) {
           await Future<void>.delayed(
@@ -1098,7 +1324,14 @@ const feedSpecs = <String, FeedSpec>{
   ),
   "The Indian Express": FeedSpec(
     "indianexpress.com",
-    ["https://indianexpress.com/feed/"],
+    [
+      "https://indianexpress.com/feed/",
+      "https://indianexpress.com/section/business/feed/",
+      "https://indianexpress.com/section/technology/feed/",
+      "https://indianexpress.com/section/india/feed/",
+      "https://indianexpress.com/section/world/feed/",
+      "https://indianexpress.com/section/sports/feed/",
+    ],
     category: "English / National",
     language: "en",
   ),
@@ -2641,22 +2874,18 @@ class NewsApi {
       final all = groups.expand((e) => e).toList()
         ..sort((a, b) => b.published.compareTo(a.published));
       final seen = <String>{};
-      final seenTitles = <String>{};
-      final cutoff = DateTime.now()
-          .subtract(
-            c.period > const Duration(days: 7)
-                ? c.period
-                : const Duration(days: 2),
-          )
-          .millisecondsSinceEpoch;
+      final cutoff = c.windowMode == 'legacy'
+          ? DateTime.now()
+                .subtract(const Duration(days: 7))
+                .millisecondsSinceEpoch
+          : 0;
       return FeedResult(
         all
             .where(
               (a) =>
                   a.published >= cutoff &&
                   a.published <= nowMs() + 3600000 &&
-                  seen.add(a.url) &&
-                  seenTitles.add(a.title.toLowerCase()),
+                  seen.add(a.url),
             )
             .toList(),
         errors,
@@ -2732,269 +2961,39 @@ class NewsApi {
   }
 }
 
-class Engine {
-  static Future<void> tick(Store db) async {
-    final token = '${nowMs()}-${math.Random.secure().nextInt(1 << 30)}';
-    final acquired = await db.transaction(() async {
-      await db.customStatement(
-        'UPDATE lease SET until_at=?,token=? WHERE id=1 AND until_at<=?',
-        [nowMs() + 600000, token, nowMs()],
-      );
-      final rows = await db.rows('SELECT token FROM lease WHERE id=1');
-      return rows.first['token'] == token;
-    });
-    if (!acquired) return;
-    try {
-      await publish(db);
-      for (final c in await db.configs()) {
-        if (!c.enabled || c.next > nowMs()) continue;
-        if (await db.setting('model', '') == '' ||
-            (await AiCredentials.read()) == null) {
-          await db.setSetting('status_${c.id}', 'Waiting for AI key and model');
-          await db.customStatement(
-            'UPDATE configs SET next_at=? WHERE id=? AND revision=?',
-            [nowMs() + c.period.inMilliseconds, c.id, c.revision],
-          );
-          continue;
-        }
-        final pause = int.tryParse(await db.setting('quota_until', '0')) ?? 0;
-        if (pause > nowMs()) {
-          await db.customStatement(
-            'UPDATE configs SET next_at=? WHERE id=? AND revision=?',
-            [pause, c.id, c.revision],
-          );
-          continue;
-        }
-        await db.customStatement(
-          'UPDATE lease SET until_at=? WHERE id=1 AND token=?',
-          [nowMs() + 600000, token],
-        );
-        await collect(db, c);
-      }
-      await publish(db);
-    } finally {
-      await db.customStatement(
-        'UPDATE lease SET until_at=0,token=\'\' WHERE id=1 AND token=?',
-        [token],
-      );
-    }
-  }
-
-  static int reportAt(Config c, DateTime started) {
-    var target = DateTime(
-      started.year,
-      started.month,
-      started.day,
-      c.report ~/ 60,
-      c.report % 60,
-    );
-    if (started.isAfter(target.add(const Duration(seconds: 59)))) {
-      target = DateTime(
-        started.year,
-        started.month,
-        started.day + 1,
-        c.report ~/ 60,
-        c.report % 60,
-      );
-    }
-    return target.millisecondsSinceEpoch;
-  }
-
-  static Future<void> collect(Store db, Config c) async {
-    final start = DateTime.now();
-    final target = reportAt(c, start);
-    bool success = false, didSearch = false;
-    var count = 0;
-    String status = 'Failed';
-    Duration? cooldown;
-    await db.setSetting('started_${c.id}', '${start.millisecondsSinceEpoch}');
-    try {
-      final credentials = await AiCredentials.read();
-      if (credentials == null) {
-        throw ApiFailure('Add your AI API key in Settings.');
-      }
-      final model = await db.setting('model', '');
-      if (model.isEmpty) throw ApiFailure('Select an AI model in Settings.');
-      final pending = await db.rows(
-        'SELECT COUNT(*) AS n FROM snapshots WHERE config_id=? AND ready_at=?',
-        [d.Variable.withInt(c.id), d.Variable.withInt(target)],
-      );
-      var left = c.limit - (pending.first['n'] as int);
-      if (left <= 0) {
-        status = 'Skipped: report already full';
-        success = true;
-        await db.setSetting('error_${c.id}', '');
-        return;
-      }
-      didSearch = true;
-      await Notices.send(
-        db,
-        'News search started',
-        '${c.name} · ${preciseTime(start.millisecondsSinceEpoch)}',
-      );
-      final result = await NewsApi.collect(c);
-      if (result.errors.length == c.feeds.length) {
-        throw ApiFailure('All selected sources are unavailable.');
-      }
-      await db.customStatement('DELETE FROM processed WHERE seen_at<?', [
-        DateTime.now()
-            .subtract(const Duration(days: 14))
-            .millisecondsSinceEpoch,
-      ]);
-      final existing = await db.rows(
-        'SELECT url FROM snapshots WHERE config_id=? UNION SELECT url FROM dismissed WHERE config_id=? UNION SELECT url FROM processed WHERE config_id=?',
-        [
-          d.Variable.withInt(c.id),
-          d.Variable.withInt(c.id),
-          d.Variable.withInt(c.id),
-        ],
-      );
-      final urls = existing.map((r) => r['url'] as String).toSet();
-      final articles = result.items
-          .where((a) => !urls.contains(a.url))
-          .toList();
-      final sent = <Article>[];
-      final selected = await NewsApi.summarize(
-        credentials,
-        model,
-        c,
-        articles,
-        sent: sent,
-        maximum: left,
-      );
-      await db.transaction(() async {
-        if (!await db.current(c)) return;
-        for (final a in sent) {
-          await db.customStatement(
-            'INSERT OR IGNORE INTO processed VALUES(?,?,?)',
-            [c.id, a.url, nowMs()],
-          );
-        }
-        for (final item in selected) {
-          if (left <= 0) break;
-          await db.customStatement(
-            'INSERT OR IGNORE INTO snapshots(config_id,config_name,title,summary,domain,source,url,published,ready_at) VALUES(?,?,?,?,?,?,?,?,?)',
-            [
-              c.id,
-              c.name,
-              item['title'],
-              item['summary'],
-              item['domain'],
-              item['source'],
-              item['url'],
-              item['published'],
-              target,
-            ],
-          );
-          left--;
-          count++;
-        }
-      });
-      if (await db.current(c)) {
-        await db.setSetting('error_${c.id}', result.errors.join(', '));
-        if (result.errors.isNotEmpty) {
-          await Notices.send(
-            db,
-            'News source error',
-            clip(result.errors.join(', '), 300),
-          );
-        }
-      }
-      status = articles.isEmpty
-          ? 'No new articles'
-          : count == 0
-          ? 'No matching articles'
-          : '$count snapshots collected';
-      success = true;
-    } catch (e) {
-      if (e is ApiFailure && e.cooldown != null) {
-        cooldown = e.cooldown;
-        await db.setSetting(
-          'quota_until',
-          '${DateTime.now().add(cooldown!).millisecondsSinceEpoch}',
-        );
-      }
-      if (await db.current(c)) {
-        final message = shortError(e);
-        await db.setSetting('error_${c.id}', message);
-        await Notices.send(db, 'News search error', '${c.name}: $message');
-      }
-    } finally {
-      if (await db.current(c)) {
-        final finished = DateTime.now();
-        final scheduled = start.add(c.period);
-        final next = success
-            ? (scheduled.isAfter(finished) ? scheduled : finished.add(c.period))
-            : finished.add(cooldown ?? const Duration(minutes: 15));
-        await db.customStatement(
-          'UPDATE configs SET next_at=? WHERE id=? AND revision=?',
-          [next.millisecondsSinceEpoch, c.id, c.revision],
-        );
-        await db.setSetting(
-          'finished_${c.id}',
-          '${finished.millisecondsSinceEpoch}',
-        );
-        await db.setSetting('status_${c.id}', status);
-        if (success && didSearch) {
-          await Notices.send(
-            db,
-            'News search completed',
-            '${c.name} · $status · Finished ${preciseTime(finished.millisecondsSinceEpoch)} · ${elapsedTime(finished.difference(start).inMilliseconds)} · Next ${preciseTime(next.millisecondsSinceEpoch)}',
-          );
-        }
-      }
-    }
-  }
-
-  static Future<void> publish(Store db) async {
-    final delivered = await db.transaction(() async {
-      final rows = await db.rows(
-        'SELECT s.config_id,s.config_name,s.ready_at,COUNT(*) AS n FROM snapshots s JOIN configs c ON c.id=s.config_id WHERE s.delivered=0 AND s.ready_at<=? AND c.enabled=1 GROUP BY s.config_id,s.ready_at',
-        [d.Variable.withInt(nowMs())],
-      );
-      for (final r in rows) {
-        await db.customStatement(
-          'UPDATE snapshots SET delivered=? WHERE config_id=? AND ready_at=? AND delivered=0',
-          [nowMs(), r['config_id'], r['ready_at']],
-        );
-      }
-      return rows;
-    });
-    for (final r in delivered) {
-      await Notices.send(
-        db,
-        'Snapshots ready',
-        '${r['config_name']}: ${r['n']} news snapshots',
-      );
-    }
-  }
-}
-
 @pragma('vm:entry-point')
-void callbackDispatcher() {
-  Workmanager().executeTask((task, input) async {
-    WidgetsFlutterBinding.ensureInitialized();
-    DartPluginRegistrant.ensureInitialized();
-    try {
-      if (await SelectedStorage.location() == null) return true;
-      await SelectedStorage.access(Engine.tick);
-      return true;
-    } catch (e) {
-      debugPrint('Background storage/search: ${shortError(e)}');
-      return false;
+Future<void> backgroundMain() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  var next = nowMs() + 60000;
+  var success = false;
+  try {
+    if (await SelectedStorage.location() != null) {
+      final deadline = nowMs() + 240000;
+      for (var step = 0; step < 16; step++) {
+        next = await SelectedStorage.access((db) async {
+          await db.setSetting('last_background_job', '${nowMs()}');
+          await ReportPipeline.tick(db);
+          return ReportPipeline.nextWake(db);
+        });
+        if (next > nowMs() + 1500 || nowMs() > deadline) break;
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+    } else {
+      next = nowMs() + 900000;
     }
-  });
+    success = true;
+  } catch (e) {
+    debugPrint('Background search: ${shortError(e)}');
+  }
+  await const MethodChannel('episteme/job')
+      .invokeMethod<void>('done', {'next': next, 'success': success});
 }
 
 Future<void> scheduleMobile() async {
   if (Platform.isAndroid) {
-    await Workmanager().initialize(callbackDispatcher);
-    await Workmanager().registerPeriodicTask(
-      appTask,
-      appTask,
-      frequency: const Duration(minutes: 15),
-      constraints: Constraints(networkType: NetworkType.connected),
-    );
+    await SelectedStorage.channel.invokeMethod<void>('schedule', {
+      'next': nowMs() + 1000,
+    });
   }
 }
 
@@ -3015,20 +3014,47 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       dark = true,
       busy = false,
       storageReady = false,
-      selectingStorage = false;
+      selectingStorage = false,
+      exactAlarmAllowed = false;
   String apiKey = '',
       model = '',
       problem = '',
       provider = 'auto',
       apiBase = '',
       storageLocation = '';
-  int storage = 0, quotaUntil = 0;
+  int storage = 0, quotaUntil = 0, aiBudget = 12, lastBackgroundJob = 0;
+  String todayStatus = '', latestBatch = '';
+  List<String> folders = [], recentDomains = [];
   Timer? _timer;
-  bool _refreshing = false, _started = false;
+  bool _refreshing = false, _started = false, _foreground = true;
   Future<void> load(Store db) async {
+    if (Platform.isAndroid) {
+      try {
+        exactAlarmAllowed =
+            await SelectedStorage.channel.invokeMethod<bool>('alarmStatus') ??
+            false;
+      } catch (_) {
+        exactAlarmAllowed = false;
+      }
+    }
     configs = await db.configs();
     today = await db.snapshots(false);
     saved = await db.snapshots(true);
+    folders = [
+      '',
+      'Outdated',
+      ...(await db.rows('SELECT name FROM folders ORDER BY name'))
+          .map((r) => r['name'] as String),
+    ];
+    recentDomains = List<String>.from(
+      jsonDecode(await db.setting('recent_domains', '[]')) as List,
+    );
+    final updated = int.tryParse(await db.setting('today_updated', '0')) ?? 0;
+    todayStatus = updated > 0 ? await db.setting('today_status', '') : '';
+    latestBatch = await db.setting('today_batch', '');
+    aiBudget = int.tryParse(await db.setting('ai_budget', '12')) ?? 12;
+    lastBackgroundJob =
+        int.tryParse(await db.setting('last_background_job', '0')) ?? 0;
     notifications = await db.setting('notifications', '1') == '1';
     dark = await db.setting('dark', '1') == '1';
     model = await db.setting('model', '');
@@ -3068,7 +3094,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       storageReady = true;
     } catch (e) {
       problem = shortError(e);
-      storageReady = false;
+      if (e is ApiFailure && !e.message.startsWith('Storage busy')) {
+        storageReady = false;
+      }
     } finally {
       _refreshing = false;
       notifyListeners();
@@ -3085,7 +3113,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       selectingStorage = false;
       await refresh();
-      if (storageReady) await start();
+      if (storageReady) {
+        await start();
+        await wake();
+      }
     }
   }
 
@@ -3105,16 +3136,16 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       problem = 'Background scheduling: ${shortError(e)}';
       notifyListeners();
     }
-    _timer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => unawaited(tick()),
-    );
+    _timer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_foreground) unawaited(tick());
+    });
     await tick();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(tick());
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) unawaited(tick());
   }
 
   Future<void> tick() async {
@@ -3122,13 +3153,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     busy = true;
     notifyListeners();
     try {
-      await SelectedStorage.access(Engine.tick, afterCommit: load);
+      final next = await SelectedStorage.access((db) async {
+        await ReportPipeline.tick(db);
+        return ReportPipeline.nextWake(db);
+      }, afterCommit: load);
       storageReady = true;
+      await wake(next);
     } catch (e) {
       problem = shortError(e);
     } finally {
       busy = false;
       notifyListeners();
+    }
+  }
+
+  Future<void> wake([int? at]) async {
+    try {
+      await SelectedStorage.channel.invokeMethod<void>('schedule', {
+        'next': at ?? nowMs() + 1000,
+      });
+    } catch (e) {
+      debugPrint(shortError(e));
     }
   }
 
@@ -3138,6 +3183,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     await SelectedStorage.access(action, afterCommit: load);
     notifyListeners();
+    await wake();
   }
 
   Future<void> saveConfig(Config c) async {
@@ -3154,59 +3200,102 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     await mutate((db) => db.remove(c));
   }
 
-  Future<void> bookmark(Snapshot s) async {
-    await mutate(
-      (db) => db.customStatement('UPDATE snapshots SET saved=? WHERE id=?', [
-        s.saved ? 0 : 1,
-        s.id,
-      ]),
-    );
+  Future<void> bookmark(Snapshot s, {bool fromSaved = false}) async {
+    await mutate((db) async {
+      if (fromSaved) {
+        await db.customStatement('DELETE FROM saved_records WHERE id=?', [
+          s.id,
+        ]);
+      } else {
+        await db.customStatement(
+          "INSERT OR IGNORE INTO saved_records(config_id,config_name,title,summary,domain,source,url,published,ready_at,delivered,saved,score,folder,check_at,missing_at,rank,analysis) SELECT config_id,config_name,title,summary,domain,source,url,published,ready_at,delivered,1,score,'',0,0,rank,analysis FROM snapshots WHERE id=?",
+          [s.id],
+        );
+      }
+    });
   }
 
   Future<void> edit(Snapshot s, String title, String summary) async {
+    if (s.folder == 'Outdated') {
+      throw ApiFailure('Outdated items contain metadata only.');
+    }
     await mutate(
       (db) => db.customStatement(
-        'UPDATE snapshots SET title=?,summary=? WHERE id=?',
+        'UPDATE saved_records SET title=?,summary=? WHERE id=?',
         [title, summary, s.id],
       ),
     );
   }
 
-  Future<void> deleteSnapshot(Snapshot s) async {
+  Future<void> deleteSnapshot(Snapshot s, {bool fromSaved = false}) async {
+    await mutate(
+      (db) => db.customStatement(
+        'DELETE FROM ${fromSaved ? 'saved_records' : 'snapshots'} WHERE id=?',
+        [s.id],
+      ),
+    );
+  }
+
+  Future<void> createFolder(String name) async {
+    final n = name.trim();
+    if (n.isEmpty ||
+        n.length > 60 ||
+        ['outdated', 'all', 'unfiled'].contains(n.toLowerCase())) {
+      throw ApiFailure('Choose a unique folder name (1–60 characters).');
+    }
+    await mutate(
+      (db) => db.customStatement('INSERT INTO folders(name) VALUES(?)', [n]),
+    );
+  }
+
+  Future<void> moveSnapshot(Snapshot s, String folder) async {
+    if (s.folder == 'Outdated' || folder == 'Outdated') {
+      throw ApiFailure('Outdated items are managed automatically.');
+    }
+    await mutate(
+      (db) => db.customStatement(
+        'UPDATE saved_records SET folder=? WHERE id=?',
+        [folder, s.id],
+      ),
+    );
+  }
+
+  Future<void> removeFolder(String folder) async {
     await mutate(
       (db) => db.transaction(() async {
         await db.customStatement(
-          'INSERT OR IGNORE INTO dismissed VALUES(?,?)',
-          [s.configId, s.url],
+          "UPDATE saved_records SET folder='' WHERE folder=?",
+          [folder],
         );
-        await db.customStatement('DELETE FROM snapshots WHERE id=?', [s.id]);
+        await db.customStatement('DELETE FROM folders WHERE name=?', [folder]);
       }),
     );
   }
 
-  Future<void> deferSearches(Store db) async {
-    for (final c in await db.configs()) {
-      if (c.enabled) {
-        await db.customStatement(
-          'UPDATE configs SET next_at=?,revision=revision+1 WHERE id=?',
-          [nowMs() + c.period.inMilliseconds, c.id],
-        );
-      }
-    }
-    await db.setSetting('quota_until', '0');
-  }
-
+  Future<void> openStorage() async =>
+      SelectedStorage.channel.invokeMethod<void>('open');
+  Future<void> openAppSettings() async =>
+      SelectedStorage.channel.invokeMethod<void>('appSettings');
+  Future<void> setBudget(int n) async =>
+      mutate((db) => db.setSetting('ai_budget', '$n'));
   Future<void> setKey(String key, String selection, String base) async {
     // No inference request is made by Save. Listing models is separate from generation.
     if (key.isEmpty) {
       await mutate((db) async {
         await AiCredentials.clear();
         await db.setSetting('model', '');
-        await deferSearches(db);
       });
       return;
     }
     final credentials = AiCredentials.resolve(key, selection, base);
+    if (apiKey == key &&
+        provider == credentials.provider &&
+        apiBase == credentials.base &&
+        quotaUntil > nowMs()) {
+      throw ApiFailure(
+        'Provider cooling down. Existing key retained. Select a cached model or wait.',
+      );
+    }
     List<String> available = [];
     ApiFailure? quota;
     try {
@@ -3221,15 +3310,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           credentials.base == apiBase &&
           available.contains(model);
       await credentials.write();
+      await db.setSetting('listed_models', jsonEncode(available));
+      await db.setSetting('listed_provider', credentials.provider);
+      await db.setSetting('listed_base', credentials.base);
       await db.setSetting(
         'model',
         available.isEmpty
             ? ''
             : keep
             ? model
-            : available.first,
+            : credentials.provider == 'openrouter'
+            ? available.firstWhere((m) => m.endsWith(':free'), orElse: () => '')
+            : '',
       );
-      await deferSearches(db);
       if (quota != null) {
         await db.setSetting(
           'quota_until',
@@ -3242,7 +3335,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
           'API key stored; model listing was rate limited. ${quota.message} Select a model later.';
       notifyListeners();
     } else {
-      problem = '';
+      problem = available.isNotEmpty && model.isEmpty
+          ? 'Choose a model in Settings before AI generation.'
+          : '';
       notifyListeners();
     }
   }
@@ -3250,7 +3345,6 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> setModel(String value) async {
     await mutate((db) async {
       await db.setSetting('model', value);
-      await deferSearches(db);
     });
     problem = '';
     notifyListeners();
@@ -3258,8 +3352,45 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<List<String>> availableModels() async {
     final credentials = await AiCredentials.read();
-    if (credentials == null) throw ApiFailure('Enter your AI API key first.');
-    return AiApi.models(credentials);
+    if (credentials == null) {
+      throw ApiFailure('Enter your AI API key first.');
+    }
+    final cached = await SelectedStorage.access((db) async {
+      if (await db.setting('listed_provider', '') != credentials.provider ||
+          await db.setting('listed_base', '') != credentials.base) {
+        return <String>[];
+      }
+      return List<String>.from(
+        jsonDecode(await db.setting('listed_models', '[]')) as List,
+      );
+    }, writeBack: false);
+    if (cached.isNotEmpty) {
+      return cached;
+    }
+    if (quotaUntil > nowMs()) {
+      throw ApiFailure(
+        'Provider cooldown active. Try after the displayed time.',
+      );
+    }
+    try {
+      final models = await AiApi.models(credentials);
+      await mutate((db) async {
+        await db.setSetting('listed_models', jsonEncode(models));
+        await db.setSetting('listed_provider', credentials.provider);
+        await db.setSetting('listed_base', credentials.base);
+      });
+      return models;
+    } on ApiFailure catch (e) {
+      if (e.cooldown != null) {
+        await mutate(
+          (db) => db.setSetting(
+            'quota_until',
+            '${nowMs() + e.cooldown!.inMilliseconds}',
+          ),
+        );
+      }
+      rethrow;
+    }
   }
 
   Future<void> setting(String key, bool value) async {
@@ -3292,21 +3423,23 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 }
 
+Color accent(BuildContext c) =>
+    Theme.of(c).brightness == Brightness.dark ? gold : const Color(0xff72501b);
 Color bg(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xff111111)
-    : const Color(0xfffaf8f4);
+    : const Color(0xfff8f7f4);
 Color panel(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xff1b1b1b)
     : const Color(0xffffffff);
 Color raised(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xff252525)
-    : const Color(0xfff0ece5);
+    : const Color(0xffedeae3);
 Color border(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xff303030)
-    : const Color(0xffded8cc);
+    : const Color(0xffc9c2b4);
 Color muted(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xff8b8985)
-    : const Color(0xff6b6862);
+    : const Color(0xff514d44);
 Color ink(BuildContext c) => Theme.of(c).brightness == Brightness.dark
     ? const Color(0xffeeece8)
     : const Color(0xff211e19);
@@ -3332,7 +3465,7 @@ Widget label(BuildContext c, String s, {String? value}) => Text.rich(
       if (value != null)
         TextSpan(
           text: ' — $value',
-          style: const TextStyle(color: gold),
+          style: TextStyle(color: accent(c)),
         ),
     ],
   ),
@@ -3381,10 +3514,10 @@ class Episteme extends StatelessWidget {
       brightness: b,
       scaffoldBackgroundColor: dark
           ? const Color(0xff111111)
-          : const Color(0xfffaf8f4),
+          : const Color(0xfff8f7f4),
       colorScheme: ColorScheme.fromSeed(seedColor: gold, brightness: b)
           .copyWith(
-            primary: gold,
+            primary: dark ? gold : const Color(0xff72501b),
             surface: dark ? const Color(0xff1b1b1b) : Colors.white,
             onSurface: dark ? const Color(0xffeeece8) : const Color(0xff211e19),
           ),
@@ -3522,14 +3655,16 @@ class _HomeState extends State<Home> {
                                 Icons.light_mode_outlined,
                               ][i],
                               size: 22,
-                              color: active ? gold : muted(context),
+                              color: active ? accent(context) : muted(context),
                             ),
                             const SizedBox(height: 5),
                             Text(
                               ['Today', 'Saved', 'Configs', 'Settings'][i],
                               style: TextStyle(
                                 fontSize: 12,
-                                color: active ? gold : muted(context),
+                                color: active
+                                    ? accent(context)
+                                    : muted(context),
                               ),
                             ),
                           ],
@@ -3573,16 +3708,47 @@ Widget tag(BuildContext c, String text) => Container(
     color: raised(c),
     borderRadius: BorderRadius.circular(20),
   ),
-  child: Text(text, style: const TextStyle(color: gold, fontSize: 11)),
+  child: Text(text, style: TextStyle(color: accent(c), fontSize: 11)),
 );
 
-class TodayPage extends StatelessWidget {
+class TodayPage extends StatefulWidget {
   const TodayPage({super.key});
+  @override
+  State<TodayPage> createState() => _TodayPageState();
+}
+
+class _TodayPageState extends State<TodayPage> {
+  String batch = '', configFilter = '';
+  int first = 1, last = 20, shown = 40;
   @override
   Widget build(BuildContext c) {
     final s = c.watch<AppState>();
     final active = s.configs.where((x) => x.enabled).toList();
-    final latest = s.today.isEmpty ? null : s.today.first;
+    if (batch != s.latestBatch) {
+      batch = s.latestBatch;
+      first = 1;
+      last = s.today.fold<int>(1, (maxRank, a) => math.max(maxRank, a.rank));
+      shown = 40;
+      configFilter = '';
+    }
+    final configs = {for (final a in s.today) '${a.configId}': a.configName};
+    final group = s.today
+        .where((a) => configFilter.isEmpty || '${a.configId}' == configFilter)
+        .toList();
+    final allMode = s.configs.any(
+      (x) =>
+          x.snapshotMode == 'all' &&
+          (configFilter.isEmpty || '${x.id}' == configFilter),
+    );
+    final maxRank = group.fold<int>(0, (v, a) => math.max(v, a.rank));
+    final upper = math.max(1, maxRank);
+    final start = first.clamp(1, upper).toInt(),
+        end = last.clamp(start, upper).toInt();
+    final visible = allMode
+        ? group
+              .where((a) => a.rank == 0 || (a.rank >= start && a.rank <= end))
+              .toList()
+        : group;
     return content(c, [
       Text(
         DateFormat('EEEE, d MMMM yyyy').format(DateTime.now()).toUpperCase(),
@@ -3598,66 +3764,233 @@ class TodayPage extends StatelessWidget {
           Expanded(
             child: Text(
               s.busy
-                  ? 'Searching news…'
-                  : latest != null
-                  ? '${latest.configName} · Last updated ${DateFormat('HH:mm').format(dateMs(latest.delivered))}'
+                  ? 'Updating…'
+                  : s.today.isNotEmpty
+                  ? 'Last updated ${preciseTime(s.today.first.delivered)}'
                   : active.isEmpty
                   ? 'No active configurations'
-                  : active.length == 1
-                  ? '${active.first.name} · Waiting for report'
-                  : '${active.length} active · Waiting for reports',
+                  : 'Waiting for report',
               style: small(c),
             ),
           ),
         ],
       ),
-      const SizedBox(height: 16),
+      if (s.todayStatus.isNotEmpty) Text(s.todayStatus, style: small(c)),
+      if (configs.length > 1)
+        DropdownButton<String>(
+          value: configs.containsKey(configFilter) ? configFilter : '',
+          isExpanded: true,
+          items: [
+            const DropdownMenuItem(
+              value: '',
+              child: Text('All configurations'),
+            ),
+            for (final e in configs.entries)
+              DropdownMenuItem(value: e.key, child: Text(e.value)),
+          ],
+          onChanged: (v) {
+            if (v != null) {
+              setState(() {
+                configFilter = v;
+                first = 1;
+                last = s.today.fold<int>(
+                  1,
+                  (maxRank, a) => math.max(maxRank, a.rank),
+                );
+                shown = 40;
+              });
+            }
+          },
+        ),
+      if (allMode && maxRank > 1) ...[
+        Text(
+          'Rank range $start–$end · ${visible.length} shown of ${group.length}',
+          style: small(c),
+        ),
+        TextButton(
+          onPressed: () async {
+            final value = await textEntry(c, 'Rank range', 'e.g. 10-25');
+            if (value == null || !mounted) {
+              return;
+            }
+            final m = RegExp(r'^\s*(\d+)\s*-\s*(\d+)\s*$').firstMatch(value);
+            if (m == null) {
+              if (c.mounted) {
+                toast(c, 'Enter ranks as first-last.');
+              }
+              return;
+            }
+            final a = int.parse(m.group(1)!), b = int.parse(m.group(2)!);
+            if (a < 1 || b < a || b > upper) {
+              if (c.mounted) {
+                toast(c, 'Enter a valid range from 1 to $upper.');
+              }
+              return;
+            }
+            setState(() {
+              first = a;
+              last = b;
+              shown = 40;
+            });
+          },
+          child: const Text('Enter rank range'),
+        ),
+        RangeSlider(
+          values: RangeValues(start.toDouble(), end.toDouble()),
+          min: 1,
+          max: upper.toDouble(),
+          divisions: upper - 1,
+          labels: RangeLabels('$start', '$end'),
+          onChanged: (v) => setState(() {
+            first = v.start.round();
+            last = v.end.round();
+            shown = 40;
+          }),
+        ),
+      ],
       if (s.today.isEmpty)
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 30),
           child: Text(
-            active.isEmpty
+            s.todayStatus.isNotEmpty
+                ? s.todayStatus
+                : active.isEmpty
                 ? 'Create a configuration to receive news snapshots.'
                 : 'No snapshots available yet.',
             textAlign: TextAlign.center,
             style: small(c, 14),
           ),
         ),
-      for (var i = 0; i < s.today.length; i++)
-        SnapshotCard(snapshot: s.today[i], number: i + 1),
+      for (var i = 0; i < math.min(shown, visible.length); i++)
+        SnapshotCard(
+          snapshot: visible[i],
+          number: visible[i].rank > 0 ? visible[i].rank : i + 1,
+        ),
+      if (visible.length > shown)
+        TextButton(
+          onPressed: () => setState(() => shown += 40),
+          child: Text('Show more (${visible.length - shown} remaining)'),
+        ),
     ], refresh: s.tick);
   }
 }
 
-class SavedPage extends StatelessWidget {
+class SavedPage extends StatefulWidget {
   const SavedPage({super.key});
+  @override
+  State<SavedPage> createState() => _SavedPageState();
+}
+
+class _SavedPageState extends State<SavedPage> {
+  String filter = 'All';
   @override
   Widget build(BuildContext c) {
     final s = c.watch<AppState>();
+    final choices = ['All', ...s.folders];
+    final active = choices.contains(filter) ? filter : 'All';
+    final items = s.saved
+        .where(
+          (v) => active == 'All' ? v.folder != 'Outdated' : v.folder == active,
+        )
+        .toList();
     return content(c, [
       Text('Saved', style: serif(c, 31, weight: FontWeight.bold)),
-      const SizedBox(height: 3),
-      Text('${s.saved.length} snapshots saved', style: small(c, 14)),
-      const SizedBox(height: 14),
-      if (s.saved.isEmpty)
-        Padding(
-          padding: const EdgeInsets.symmetric(vertical: 30),
-          child: Text(
-            'No saved snapshots.',
-            textAlign: TextAlign.center,
-            style: small(c, 14),
+      Text('${s.saved.length} saved records', style: small(c)),
+      Row(
+        children: [
+          Expanded(
+            child: DropdownButton<String>(
+              isExpanded: true,
+              value: active,
+              items: [
+                for (final f in choices)
+                  DropdownMenuItem(
+                    value: f,
+                    child: Text(f.isEmpty ? 'Unfiled' : f),
+                  ),
+              ],
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() => filter = v);
+                }
+              },
+            ),
           ),
+          IconButton(
+            tooltip: 'Create folder',
+            onPressed: () async {
+              final n = await textEntry(c, 'Create folder', 'Folder name');
+              if (n != null && c.mounted) {
+                await act(c, () => s.createFolder(n));
+              }
+            },
+            icon: const Icon(Icons.create_new_folder_outlined),
+          ),
+          if (active != 'All' && active.isNotEmpty && active != 'Outdated')
+            IconButton(
+              tooltip: 'Remove folder (keep snapshots)',
+              onPressed: () async {
+                if (await confirm(
+                      c,
+                      'Remove folder?',
+                      'Snapshots will move to Unfiled.',
+                      'Remove',
+                    ) &&
+                    c.mounted) {
+                  await act(c, () => s.removeFolder(active));
+                }
+              },
+              icon: const Icon(Icons.delete_outline),
+            ),
+        ],
+      ),
+      if (items.isEmpty)
+        Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text('No snapshots in this folder.', style: small(c)),
         ),
-      for (var i = 0; i < s.saved.length; i++)
-        SnapshotCard(snapshot: s.saved[i], number: i + 1),
+      for (var i = 0; i < items.length; i++)
+        SnapshotCard(snapshot: items[i], number: i + 1, fromSaved: true),
     ], refresh: s.refresh);
   }
+}
+
+Future<String?> textEntry(BuildContext c, String title, String hint) async {
+  final ctrl = TextEditingController();
+  final value = await showDialog<String>(
+    context: c,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: TextField(
+        controller: ctrl,
+        decoration: InputDecoration(hintText: hint),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+          child: const Text('Save'),
+        ),
+      ],
+    ),
+  );
+  ctrl.dispose();
+  return value;
 }
 
 class SnapshotCard extends StatelessWidget {
   final Snapshot snapshot;
   final int number;
-  const SnapshotCard({super.key, required this.snapshot, required this.number});
+  final bool fromSaved;
+  const SnapshotCard({
+    super.key,
+    required this.snapshot,
+    required this.number,
+    this.fromSaved = false,
+  });
   @override
   Widget build(BuildContext c) {
     final state = c.read<AppState>();
@@ -3668,8 +4001,8 @@ class SnapshotCard extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: GestureDetector(
-        onLongPress: () => snapshotMenu(c, snapshot),
-        onSecondaryTap: () => snapshotMenu(c, snapshot),
+        onLongPress: () => snapshotMenu(c, snapshot, fromSaved: fromSaved),
+        onSecondaryTap: () => snapshotMenu(c, snapshot, fromSaved: fromSaved),
         child: Container(
           padding: const EdgeInsets.all(16),
           decoration: box(c),
@@ -3680,16 +4013,42 @@ class SnapshotCard extends StatelessWidget {
                 children: [
                   tag(c, snapshot.domain),
                   const SizedBox(width: 8),
-                  Expanded(child: Text(snapshot.source, style: small(c))),
+                  Expanded(
+                    child: Text(
+                      '${snapshot.source} · ${snapshot.score}/100${snapshot.analysis.isEmpty ? '' : ' · ${snapshot.analysis}'}',
+                      style: small(c),
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 10),
               Text('$number. ${snapshot.title}', style: serif(c, 16)),
               const SizedBox(height: 7),
               Text(
-                snapshot.summary,
+                snapshot.folder == 'Outdated'
+                    ? 'Source unavailable. Cached summary removed.'
+                    : snapshot.summary,
                 style: small(c, 14).copyWith(height: 1.65),
               ),
+              if (fromSaved &&
+                  snapshot.folder != 'Outdated' &&
+                  snapshot.missingAt > 0)
+                Text(
+                  'Source returned not found; awaiting confirmation.',
+                  style: small(c),
+                ),
+              if (fromSaved &&
+                  snapshot.folder != 'Outdated' &&
+                  !(Uri.tryParse(snapshot.url)?.host ==
+                          sourceSpec(snapshot.source)?.host ||
+                      (Uri.tryParse(snapshot.url)?.host.endsWith(
+                            '.${sourceSpec(snapshot.source)?.host}',
+                          ) ??
+                          false)))
+                Text(
+                  'Publisher URL not verified; automatic removal check unavailable.',
+                  style: small(c),
+                ),
               const SizedBox(height: 12),
               line(c),
               const SizedBox(height: 8),
@@ -3708,15 +4067,35 @@ class SnapshotCard extends StatelessWidget {
                       minWidth: 32,
                       minHeight: 32,
                     ),
-                    tooltip: snapshot.saved
+                    tooltip: fromSaved
                         ? 'Remove from saved'
+                        : snapshot.saved
+                        ? 'Already saved'
                         : 'Save snapshot',
-                    onPressed: () => act(c, () => state.bookmark(snapshot)),
+                    onPressed: !fromSaved && snapshot.saved
+                        ? null
+                        : () => act(
+                            c,
+                            () =>
+                                state.bookmark(snapshot, fromSaved: fromSaved),
+                          ),
                     icon: Icon(
                       snapshot.saved ? Icons.bookmark : Icons.bookmark_border,
-                      color: snapshot.saved ? gold : muted(c),
+                      color: snapshot.saved ? accent(c) : muted(c),
                       size: 19,
                     ),
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 30,
+                      minHeight: 32,
+                    ),
+                    tooltip: 'Snapshot actions',
+                    onPressed: () =>
+                        snapshotMenu(c, snapshot, fromSaved: fromSaved),
+                    icon: Icon(Icons.more_vert, color: muted(c), size: 18),
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
@@ -3746,7 +4125,11 @@ class SnapshotCard extends StatelessWidget {
   }
 }
 
-Future<void> snapshotMenu(BuildContext c, Snapshot s) async {
+Future<void> snapshotMenu(
+  BuildContext c,
+  Snapshot s, {
+  required bool fromSaved,
+}) async {
   final state = c.read<AppState>();
   final choice = await showModalBottomSheet<String>(
     context: c,
@@ -3755,11 +4138,17 @@ Future<void> snapshotMenu(BuildContext c, Snapshot s) async {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (s.saved)
+          if (fromSaved && s.folder != 'Outdated')
             ListTile(
               leading: const Icon(Icons.edit_outlined),
               title: const Text('Edit snapshot'),
               onTap: () => Navigator.pop(ctx, 'edit'),
+            ),
+          if (fromSaved && s.folder != 'Outdated')
+            ListTile(
+              leading: const Icon(Icons.folder_open),
+              title: const Text('Move to folder'),
+              onTap: () => Navigator.pop(ctx, 'move'),
             ),
           ListTile(
             leading: const Icon(Icons.delete_outline, color: red),
@@ -3779,11 +4168,30 @@ Future<void> snapshotMenu(BuildContext c, Snapshot s) async {
     if (await confirm(
           c,
           'Delete snapshot?',
-          'This snapshot will be permanently removed.',
+          fromSaved
+              ? 'Only the saved copy will be removed.'
+              : 'Only the Today copy will be removed.',
           'Delete',
         ) &&
         c.mounted) {
-      await act(c, () => state.deleteSnapshot(s));
+      await act(c, () => state.deleteSnapshot(s, fromSaved: fromSaved));
+    }
+  } else if (choice == 'move') {
+    final folder = await showDialog<String>(
+      context: c,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Move to folder'),
+        children: [
+          for (final f in state.folders.where((v) => v != 'Outdated'))
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, f),
+              child: Text(f.isEmpty ? 'Unfiled' : f),
+            ),
+        ],
+      ),
+    );
+    if (folder != null && c.mounted) {
+      await act(c, () => state.moveSnapshot(s, folder));
     }
   } else if (choice == 'edit') {
     final title = TextEditingController(text: s.title),
@@ -3962,11 +4370,11 @@ class ConfigCard extends StatelessWidget {
               spacing: 12,
               runSpacing: 3,
               children: [
-                meta(c, Icons.access_time, config.cadence),
+                meta(c, Icons.access_time, 'Daily · collection 15 min before'),
                 meta(
                   c,
                   Icons.circle,
-                  'Report at ${reportClock(config.report)}',
+                  'Report at ${reportClockSeconds(config.report, config.reportSecond)}',
                 ),
               ],
             ),
@@ -3974,12 +4382,12 @@ class ConfigCard extends StatelessWidget {
             meta(
               c,
               Icons.view_agenda_outlined,
-              'Max ${config.limit} snapshots · ${config.feeds.length} sources',
+              '${config.snapshotMode == 'all' ? 'All ranked' : 'Max ${config.limit}'} snapshots · ${config.feeds.length} sources',
             ),
             if (config.enabled) ...[
               const SizedBox(height: 7),
               Text(
-                'Next search: ${config.next == 0 ? 'Not scheduled' : DateFormat('d MMM, HH:mm:ss').format(dateMs(config.next))}',
+                'Next check: ${config.next == 0 ? 'Not scheduled' : DateFormat('d MMM, HH:mm:ss').format(dateMs(config.next))}',
                 style: small(c),
               ),
               if ((s.starts[config.id] ?? 0) > 0)
@@ -4159,48 +4567,72 @@ class ConfigForm extends StatefulWidget {
 }
 
 class _ConfigFormState extends State<ConfigForm> {
-  late final TextEditingController name, interval;
-  final sourceQuery = TextEditingController();
-  String category = 'All sources';
-  int sourceLimit = 24;
+  late final TextEditingController name;
+  final sourceQuery = TextEditingController(),
+      domainQuery = TextEditingController();
+  String category = 'All sources',
+      snapshotMode = 'limited',
+      alarmUri = '',
+      alarmName = '';
+  int sourceLimit = 30;
   late Set<String> selectedDomains, selectedSources;
-  late String unit;
-  late int hour, minute, limit;
+  late int hour, minute, second, limit;
+  Map<String, int> quotas = {};
   bool saving = false;
   @override
   void initState() {
     super.initState();
     final c = widget.config;
     name = TextEditingController(text: c?.name ?? '');
-    interval = TextEditingController(text: '${c?.interval ?? 6}');
     selectedDomains = {...?c?.topics};
     selectedSources = {...?c?.feeds};
-    unit = c?.unit ?? 'hours';
     hour = (c?.report ?? 480) ~/ 60;
     minute = (c?.report ?? 480) % 60;
-    limit = c?.limit ?? 5;
-    name.addListener(changed);
-    interval.addListener(changed);
-  }
-
-  void changed() {
-    if (mounted) setState(() {});
+    second = c?.reportSecond ?? 0;
+    limit = (c?.limit ?? 5).clamp(5, 20).toInt();
+    snapshotMode = c?.snapshotMode ?? 'limited';
+    alarmUri = c?.alarmUri ?? '';
+    alarmName = c?.alarmName ?? '';
+    quotas = {...?c?.quotas};
   }
 
   @override
   void dispose() {
     name.dispose();
-    interval.dispose();
     sourceQuery.dispose();
+    domainQuery.dispose();
     super.dispose();
   }
 
+  Map<String, int> get activeQuotas => {
+    for (final e in quotas.entries)
+      if (e.value > 0 &&
+          (e.key.startsWith('d:')
+              ? selectedDomains.contains(e.key.substring(2))
+              : selectedSources.contains(e.key.substring(2))))
+        e.key: e.value,
+  };
   bool get valid =>
       name.text.trim().isNotEmpty &&
       selectedDomains.isNotEmpty &&
       selectedSources.isNotEmpty &&
-      (int.tryParse(interval.text) ?? 0) > 0 &&
-      (int.tryParse(interval.text) ?? 0) <= 365;
+      (snapshotMode == 'all' ||
+          activeQuotas.values.fold<int>(0, (a, b) => a + b) <= limit);
+  Future<void> pickAlarm() async {
+    try {
+      final result = await SelectedStorage.channel
+          .invokeMapMethod<String, String>('chooseAudio');
+      if (result != null && mounted) {
+        setState(() {
+          alarmUri = result['uri'] ?? '';
+          alarmName = result['name'] ?? 'Selected MP3';
+        });
+      }
+    } catch (e) {
+      if (mounted) toast(context, shortError(e));
+    }
+  }
+
   Future<void> save() async {
     if (!valid || saving) return;
     setState(() => saving = true);
@@ -4210,15 +4642,21 @@ class _ConfigFormState extends State<ConfigForm> {
         Config(
           id: old?.id ?? 0,
           name: name.text.trim(),
-          topics: domains.where(selectedDomains.contains).toList(),
+          topics: selectedDomains.toList(),
           feeds: selectedSources.toList(),
-          interval: int.parse(interval.text),
-          unit: unit,
+          interval: 1,
+          unit: 'days',
           report: hour * 60 + minute,
           limit: limit,
           enabled: old?.enabled ?? true,
           next: nowMs(),
           revision: old?.revision ?? 0,
+          windowMode: 'report',
+          reportSecond: second,
+          quotas: activeQuotas,
+          snapshotMode: snapshotMode,
+          alarmUri: alarmUri,
+          alarmName: alarmName,
         ),
       );
       if (mounted) Navigator.pop(context);
@@ -4230,6 +4668,33 @@ class _ConfigFormState extends State<ConfigForm> {
     }
   }
 
+  List<String> matchingDomains(BuildContext c) {
+    final q = domainQuery.text.trim().toLowerCase();
+    final recent = c.watch<AppState>().recentDomains;
+    return (q.isEmpty
+            ? {...recent, ...domains.take(10)}.take(10)
+            : domains.where((x) => x.toLowerCase().contains(q)))
+        .where((x) => !selectedDomains.contains(x))
+        .toList();
+  }
+
+  Widget quotaRow(BuildContext c, String key) => Row(
+    children: [
+      Expanded(child: Text(key.substring(2), style: small(c, 13))),
+      IconButton(
+        onPressed: () =>
+            setState(() => quotas[key] = math.max(0, (quotas[key] ?? 0) - 1)),
+        icon: const Icon(Icons.remove),
+      ),
+      Text('${quotas[key] ?? 0}'),
+      IconButton(
+        onPressed: () => setState(
+          () => quotas[key] = math.min(limit, (quotas[key] ?? 0) + 1),
+        ),
+        icon: const Icon(Icons.add),
+      ),
+    ],
+  );
   @override
   Widget build(BuildContext c) {
     return Scaffold(
@@ -4251,7 +4716,7 @@ class _ConfigFormState extends State<ConfigForm> {
             child: Text(
               'Save',
               style: TextStyle(
-                color: valid ? gold : muted(c),
+                color: valid ? accent(c) : muted(c),
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -4270,6 +4735,7 @@ class _ConfigFormState extends State<ConfigForm> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: name,
+                  onChanged: (_) => setState(() {}),
                   maxLength: 80,
                   decoration: inputDecoration(
                     c,
@@ -4279,7 +4745,21 @@ class _ConfigFormState extends State<ConfigForm> {
                 const SizedBox(height: 20),
                 label(c, 'DOMAINS'),
                 const SizedBox(height: 8),
-                chips(c, domains, selectedDomains),
+                TextField(
+                  controller: domainQuery,
+                  onChanged: (_) => setState(() {}),
+                  decoration: inputDecoration(c, 'Search domains'),
+                ),
+                const SizedBox(height: 6),
+                if (selectedDomains.isNotEmpty)
+                  chips(c, selectedDomains.toList(), selectedDomains),
+                Text(
+                  domainQuery.text.isEmpty
+                      ? 'Recent and quick domains'
+                      : 'Matching domains',
+                  style: small(c),
+                ),
+                chips(c, matchingDomains(c), selectedDomains),
                 const SizedBox(height: 20),
                 label(
                   c,
@@ -4289,7 +4769,7 @@ class _ConfigFormState extends State<ConfigForm> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: sourceQuery,
-                  onChanged: (_) => setState(() => sourceLimit = 24),
+                  onChanged: (_) => setState(() => sourceLimit = 30),
                   decoration: inputDecoration(c, 'Search news sources'),
                 ),
                 DropdownButton<String>(
@@ -4303,7 +4783,7 @@ class _ConfigFormState extends State<ConfigForm> {
                     if (v != null) {
                       setState(() {
                         category = v;
-                        sourceLimit = 24;
+                        sourceLimit = 30;
                       });
                     }
                   },
@@ -4330,72 +4810,11 @@ class _ConfigFormState extends State<ConfigForm> {
                     ),
                   ),
                 const SizedBox(height: 20),
-                label(c, 'COLLECTION INTERVAL'),
-                const SizedBox(height: 8),
-                Container(
-                  clipBehavior: Clip.antiAlias,
-                  decoration: box(c),
-                  height: 46,
-                  child: Row(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: Text('Every', style: small(c, 14)),
-                      ),
-                      Expanded(
-                        child: TextField(
-                          controller: interval,
-                          textAlign: TextAlign.center,
-                          keyboardType: TextInputType.number,
-                          inputFormatters: [
-                            FilteringTextInputFormatter.digitsOnly,
-                            LengthLimitingTextInputFormatter(3),
-                          ],
-                          decoration: const InputDecoration(
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: EdgeInsets.symmetric(vertical: 12),
-                          ),
-                        ),
-                      ),
-                      for (final u in ['minutes', 'hours', 'days'])
-                        InkWell(
-                          onTap: () => setState(() => unit = u),
-                          child: Container(
-                            width: 60,
-                            height: 46,
-                            alignment: Alignment.center,
-                            color: u == unit ? gold : Colors.transparent,
-                            child: Text(
-                              u,
-                              style: TextStyle(
-                                color: u == unit ? Colors.black : muted(c),
-                                fontWeight: u == unit
-                                    ? FontWeight.w600
-                                    : FontWeight.normal,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
+                label(
+                  c,
+                  'REPORT TIME',
+                  value: reportClockSeconds(hour * 60 + minute, second),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  'News will be collected every ${interval.text.isEmpty ? '0' : interval.text} $unit',
-                  style: small(c),
-                ),
-                if (unit == 'minutes' &&
-                    (int.tryParse(interval.text) ?? 0) < 15)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 5),
-                    child: Text(
-                      'Under 15 minutes: app must be open for frequent collection. Android background runs may be delayed.',
-                      style: small(c),
-                    ),
-                  ),
-                const SizedBox(height: 20),
-                label(c, 'REPORT TIME', value: reportClock(hour * 60 + minute)),
                 const SizedBox(height: 8),
                 Container(
                   decoration: box(c),
@@ -4429,6 +4848,20 @@ class _ConfigFormState extends State<ConfigForm> {
                           ],
                         ),
                       ),
+                      Text(':', style: serif(c, 24).copyWith(color: muted(c))),
+                      Expanded(
+                        child: Column(
+                          children: [
+                            Text('Seconds', style: small(c)),
+                            spinner(
+                              c,
+                              two(second),
+                              () => setState(() => second = (second + 1) % 60),
+                              () => setState(() => second = (second + 59) % 60),
+                            ),
+                          ],
+                        ),
+                      ),
                       Column(
                         children: [
                           meridiem(
@@ -4453,32 +4886,105 @@ class _ConfigFormState extends State<ConfigForm> {
                   onPressed: () => pickReportTime(c),
                   child: const Text('Enter hours and minutes'),
                 ),
+                Text(
+                  'Daily report. Collection is scheduled 15 minutes before this time; Android may delay background tasks.',
+                  style: small(c),
+                ),
                 const SizedBox(height: 20),
-                label(c, 'MAX SNAPSHOTS', value: '$limit'),
-                const SizedBox(height: 6),
+                label(c, 'REPORT ALARM'),
+                Text(
+                  alarmName.isEmpty ? 'Default alarm sound' : alarmName,
+                  style: small(c),
+                ),
                 Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('1', style: small(c)),
-                    Text('20', style: small(c)),
+                    TextButton(
+                      onPressed: pickAlarm,
+                      child: const Text('Choose MP3'),
+                    ),
+                    if (alarmUri.isNotEmpty)
+                      TextButton(
+                        onPressed: () => setState(() {
+                          alarmUri = '';
+                          alarmName = '';
+                        }),
+                        child: const Text('Use default'),
+                      ),
                   ],
                 ),
-                SliderTheme(
-                  data: SliderTheme.of(c).copyWith(
-                    activeTrackColor: gold,
-                    inactiveTrackColor: raised(c),
-                    thumbColor: gold,
-                    trackHeight: 3,
-                  ),
-                  child: Slider(
-                    value: limit.toDouble(),
-                    min: 1,
-                    max: 20,
-                    divisions: 19,
-                    label: '$limit',
-                    onChanged: (v) => setState(() => limit = v.round()),
-                  ),
+                TextButton(
+                  onPressed: () => act(c, () async {
+                    await SelectedStorage.channel.invokeMethod<void>(
+                      'exactAlarmSettings',
+                    );
+                  }),
+                  child: const Text('Allow exact alarms'),
                 ),
+                const SizedBox(height: 20),
+                label(c, 'SNAPSHOT MODE'),
+                DropdownButton<String>(
+                  value: snapshotMode,
+                  isExpanded: true,
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'all',
+                      child: Text('All collected relevant news'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'limited',
+                      child: Text('Limit to top snapshots'),
+                    ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) {
+                      setState(() => snapshotMode = v);
+                    }
+                  },
+                ),
+                if (snapshotMode == 'limited') ...[
+                  label(c, 'MAX SNAPSHOTS', value: '$limit'),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('5', style: small(c)),
+                      Text('20', style: small(c)),
+                    ],
+                  ),
+                  SliderTheme(
+                    data: SliderTheme.of(c).copyWith(
+                      activeTrackColor: gold,
+                      inactiveTrackColor: raised(c),
+                      thumbColor: gold,
+                      trackHeight: 3,
+                    ),
+                    child: Slider(
+                      value: limit.toDouble(),
+                      min: 5,
+                      max: 20,
+                      divisions: 15,
+                      label: '$limit',
+                      onChanged: (v) => setState(() => limit = v.round()),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  label(c, 'RESERVED SNAPSHOTS'),
+                  Text(
+                    'Each reservation uses a distinct slot. Remaining slots follow AI score. Unavailable reservations are reported.',
+                    style: small(c),
+                  ),
+                  for (final d in selectedDomains) quotaRow(c, 'd:$d'),
+                  for (final f in selectedSources) quotaRow(c, 's:$f'),
+                  Text(
+                    'Reserved ${activeQuotas.values.fold<int>(0, (a, b) => a + b)} / $limit',
+                    style: small(c),
+                  ),
+                  if (activeQuotas.values.fold<int>(0, (a, b) => a + b) > limit)
+                    const Text(
+                      'Reserved slots exceed the total.',
+                      style: TextStyle(color: red),
+                    ),
+                ],
               ],
             ),
           ),
@@ -4489,15 +4995,20 @@ class _ConfigFormState extends State<ConfigForm> {
 
   List<String> matchingSources() {
     final q = sourceQuery.text.trim().toLowerCase();
-    return [
-      ...sources,
-      ...selectedSources.where((x) => x.startsWith(customFeedPrefix)),
-    ].where((x) {
-      final spec = sourceSpec(x);
-      return !selectedSources.contains(x) &&
-          (category == 'All sources' || spec?.category == category) &&
-          (x.toLowerCase().contains(q) || (spec?.host.contains(q) ?? false));
-    }).toList();
+    return (q.isEmpty && category == 'All sources'
+            ? quickIndianSources
+            : [
+                ...sources,
+                ...selectedSources.where((x) => x.startsWith(customFeedPrefix)),
+              ])
+        .where((x) {
+          final spec = sourceSpec(x);
+          return !selectedSources.contains(x) &&
+              (category == 'All sources' || spec?.category == category) &&
+              (x.toLowerCase().contains(q) ||
+                  (spec?.host.contains(q) ?? false));
+        })
+        .toList();
   }
 
   Future<void> addCustom(BuildContext c) async {
@@ -4600,7 +5111,7 @@ class _ConfigFormState extends State<ConfigForm> {
       const SizedBox(height: 5),
       InkWell(
         onTap: () => pickReportTime(c),
-        child: Text(value, style: serif(c, 31, weight: FontWeight.bold)),
+        child: Text(value, style: serif(c, 25, weight: FontWeight.bold)),
       ),
       const SizedBox(height: 5),
       arrow(c, Icons.keyboard_arrow_down, down),
@@ -4839,7 +5350,17 @@ class _SettingsPageState extends State<SettingsPage> {
                   Padding(
                     padding: const EdgeInsets.only(bottom: 5),
                     child: InkWell(
-                      onTap: () => act(c, () => s.setModel(m)),
+                      onTap: () => act(c, () async {
+                        if (m.endsWith(':free') ||
+                            await confirm(
+                              c,
+                              'Use this AI model?',
+                              'The app cannot verify the provider’s free quota or billing status. Continue only if this model is eligible for your account.',
+                              'Select model',
+                            )) {
+                          await s.setModel(m);
+                        }
+                      }),
                       child: Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 11,
@@ -4890,13 +5411,91 @@ class _SettingsPageState extends State<SettingsPage> {
       ]),
       const SizedBox(height: 15),
       settingsBox(c, [
+        section(c, 'AI REQUEST BUDGET'),
+        Padding(
+          padding: const EdgeInsets.all(15),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${s.aiBudget} generation attempts/day (local cap)',
+                style: small(c, 14),
+              ),
+              DropdownButton<int>(
+                value: s.aiBudget.clamp(1, 30).toInt(),
+                isExpanded: true,
+                items: [
+                  for (var i = 1; i <= 30; i++)
+                    DropdownMenuItem(value: i, child: Text('$i attempts/day')),
+                ],
+                onChanged: (v) {
+                  if (v != null) {
+                    unawaited(act(c, () => s.setBudget(v)));
+                  }
+                },
+              ),
+              Text(
+                'At least 60 seconds between generation calls; 80,000 estimated tokens/day. Provider quotas may be lower. Choose a free model/account.',
+                style: small(c),
+              ),
+            ],
+          ),
+        ),
+      ]),
+      const SizedBox(height: 15),
+      settingsBox(c, [
         section(c, 'NOTIFICATIONS'),
         settingRow(
           c,
           'Local Notifications',
-          'Search start, completion, snapshots ready',
+          'Search start, completion, report alarm',
           s.notifications,
           (v) => act(c, () => s.setting('notifications', v)),
+        ),
+      ]),
+      const SizedBox(height: 15),
+      settingsBox(c, [
+        section(c, 'BACKGROUND SEARCH'),
+        Padding(
+          padding: const EdgeInsets.all(15),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.lastBackgroundJob == 0
+                    ? 'No OS background job recorded yet.'
+                    : 'Last OS background job: ${DateFormat('d MMM HH:mm:ss').format(dateMs(s.lastBackgroundJob))}',
+                style: small(c, 13),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                'Allow background battery usage and notifications. Force-stopping the app suspends Android jobs until it is opened again.',
+                style: small(c),
+              ),
+              Text(
+                s.exactAlarmAllowed ? 'Exact alarm access enabled' : 'Exact alarm access not granted — report notification may be late and MP3 playback unavailable.',
+                style: small(c),
+              ),
+              TextButton(
+                onPressed: () => act(c, () async {
+                  await SelectedStorage.channel.invokeMethod<void>(
+                    'exactAlarmSettings',
+                  );
+                }),
+                child: const Text('Alarm & reminder access'),
+              ),
+              TextButton(
+                onPressed: () => act(c, () async {
+                  await SelectedStorage.channel.invokeMethod<void>('stopAlarm');
+                }),
+                child: const Text('Stop report alarm'),
+              ),
+              TextButton(
+                onPressed: () => act(c, s.openAppSettings),
+                child: const Text('Open Android app settings'),
+              ),
+            ],
+          ),
         ),
       ]),
       const SizedBox(height: 15),
@@ -4926,6 +5525,10 @@ class _SettingsPageState extends State<SettingsPage> {
                     ? null
                     : () => act(c, s.chooseStorage),
                 child: const Text('Change storage location'),
+              ),
+              TextButton(
+                onPressed: () => act(c, s.openStorage),
+                child: const Text('Open storage folder'),
               ),
             ],
           ),
@@ -4971,7 +5574,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ]),
       const SizedBox(height: 22),
-      Center(child: Text('Episteme v1.0.0', style: small(c))),
+      Center(child: Text('Episteme v3.0.0', style: small(c))),
     ], refresh: s.refresh);
   }
 
@@ -4991,7 +5594,7 @@ class _SettingsPageState extends State<SettingsPage> {
     onPressed: loading ? null : f,
     style: TextButton.styleFrom(
       backgroundColor: raised(c),
-      foregroundColor: gold,
+      foregroundColor: accent(c),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       minimumSize: const Size(0, 26),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,

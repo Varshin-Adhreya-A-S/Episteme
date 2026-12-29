@@ -1,18 +1,14 @@
-
 name: episteme
 description: Local scheduled news snapshots.
 publish_to: 'none'
-
-version: 1.0.0+1
-
+version: 3.0.0+3
 environment:
   sdk: '>=3.13.0 <4.0.0'
-
 dependencies:
   flutter:
     sdk: flutter
-
   material_ui: ^1.0.0
+  crypto: ^3.0.8
   drift: ^2.35.4
   provider: ^6.1.5+1
   path: ^1.9.1
@@ -23,19 +19,13 @@ dependencies:
   xml: ^7.1.0
   intl: ^0.20.2
   url_launcher: ^6.3.3
-  workmanager: ^0.10.10
-
   episteme_storage:
     path: plugins/episteme_storage
-
 dev_dependencies:
   flutter_test:
     sdk: flutter
-
   integration_test:
     sdk: flutter
-
   flutter_lints: ^6.0.0
-
 flutter:
   uses-material-design: true

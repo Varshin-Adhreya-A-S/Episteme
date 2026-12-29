@@ -21,7 +21,7 @@ import io.flutter.plugin.common.PluginRegistry;
 
 public final class EpistemeStoragePlugin implements FlutterPlugin, ActivityAware,
     MethodChannel.MethodCallHandler, PluginRegistry.ActivityResultListener {
-  private static final int PICK = 48151;
+  private static final int PICK = 48151, AUDIO = 48152;
   private static final String PREFIX = "episteme-data-";
   private static final Object MUTEX = new Object();
   private static EpistemeStoragePlugin owner;
@@ -94,6 +94,36 @@ public final class EpistemeStoragePlugin implements FlutterPlugin, ActivityAware
   private void handle(MethodCall c,MethodChannel.Result r){
     try{
       switch(c.method){
+        case "syncAlarms":
+          List<?> alarms=c.argument("alarms");Boolean enabled=c.argument("notifications");
+          EpistemeAlarmReceiver.sync(context,alarms==null?Collections.emptyList():alarms,Boolean.TRUE.equals(enabled));r.success(null);return;
+        case "exactAlarmSettings":
+          if(binding==null)throw new IllegalStateException("Open alarm settings from the app");
+          if(android.os.Build.VERSION.SDK_INT>=31&&!EpistemeAlarmReceiver.exactAllowed(context)){
+            binding.getActivity().startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:"+context.getPackageName())));
+          }r.success(null);return;
+        case "stopAlarm": context.stopService(new Intent(context,EpistemeAlarmService.class));r.success(null);return;
+        case "alarmStatus": r.success(EpistemeAlarmReceiver.exactAllowed(context));return;
+        case "chooseAudio":
+          if(binding==null||pending!=null)throw new IllegalStateException("Audio selection requires the open app");
+          Intent audio=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("audio/*").addCategory(Intent.CATEGORY_OPENABLE);
+          audio.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+          pending=r;try{binding.getActivity().startActivityForResult(audio,AUDIO);}catch(Exception e){pending=null;throw e;}return;
+        case "schedule": Number at=c.argument("next");EpistemeJobService.schedule(context,at==null?System.currentTimeMillis()+1000:at.longValue());r.success(null);return;
+        case "appSettings":
+          if(binding==null)throw new IllegalStateException("Open app settings from the app");
+          binding.getActivity().startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+context.getPackageName())));r.success(null);return;
+        case "open":
+          if(binding==null)throw new IllegalStateException("Open storage from the app");
+          String selected=prefs().getString("tree",null);if(selected==null)throw new IOException("No folder selected");
+          Uri folder=root(tree(selected));
+          Intent view=new Intent(Intent.ACTION_VIEW).setDataAndType(folder,DocumentsContract.Document.MIME_TYPE_DIR).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+          try{binding.getActivity().startActivity(view);}catch(android.content.ActivityNotFoundException ex){
+            Intent browse=new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+            if(android.os.Build.VERSION.SDK_INT>=26)browse.putExtra(DocumentsContract.EXTRA_INITIAL_URI,folder);
+            binding.getActivity().startActivity(browse);
+          }
+          r.success(null);return;
         case "get": r.success(prefs().getString("tree",null));return;
         case "choose":
           if(binding==null||pending!=null)throw new IllegalStateException("Folder selection requires the open app");
@@ -110,8 +140,19 @@ public final class EpistemeStoragePlugin implements FlutterPlugin, ActivityAware
     }catch(Exception e){r.error("storage",e.getMessage(),null);}
   }
   @Override public boolean onActivityResult(int request,int result,Intent data){
-    if(request!=PICK)return false;MethodChannel.Result r=pending;pending=null;if(r==null)return true;
+    if(request!=PICK&&request!=AUDIO)return false;MethodChannel.Result r=pending;pending=null;if(r==null)return true;
     if(result!=Activity.RESULT_OK||data==null||data.getData()==null){r.success(null);return true;}
+    if(request==AUDIO){
+      try{
+        Uri u=data.getData();String name="";
+        try(Cursor cursor=resolver().query(u,new String[]{android.provider.OpenableColumns.DISPLAY_NAME},null,null,null)){if(cursor!=null&&cursor.moveToFirst())name=cursor.getString(0);}
+        String mime=resolver().getType(u);
+        if(!"audio/mpeg".equals(mime)&&(name==null||!name.toLowerCase(Locale.ROOT).endsWith(".mp3")))throw new IOException("Choose an MP3 audio file.");
+        if((data.getFlags()&Intent.FLAG_GRANT_READ_URI_PERMISSION)==0)throw new IOException("Audio read permission unavailable");
+        resolver().takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Map<String,String> resultMap=new HashMap<>();resultMap.put("uri",u.toString());resultMap.put("name",name==null?"Selected MP3":name);r.success(resultMap);
+      }catch(Exception e){r.error("audio",e.getMessage(),null);}return true;
+    }
     try{Uri u=tree(data.getData().toString());int flags=data.getFlags()&(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);if(flags!=(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION))throw new IOException("Folder must permit both reading and writing");resolver().takePersistableUriPermission(u,flags);r.success(u.toString());}catch(Exception e){r.error("storage",e.getMessage(),null);}return true;
   }
 }
